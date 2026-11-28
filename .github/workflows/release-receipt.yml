@@ -1,13 +1,14 @@
 name: Release Receipt evidence
 
-on: push
+on:
+  push:
+    branches: ["actionable-failure"]
 
 permissions:
   contents: read
 
 jobs:
   evidence:
-    if: github.ref_type == 'branch'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -17,14 +18,78 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - name: Install dependencies
+        if: ${{ hashFiles('package-lock.json') != '' }}
+        run: npm ci
       - name: Run repository tests
         id: tests
-        run: npm test
+        run: |
+          cat > "$RUNNER_TEMP/rr-node-reporter.mjs" <<'NODE'
+          import { isAbsolute, relative } from 'node:path';
+          const scalar = value => value === null || typeof value === 'boolean' ||
+            (typeof value === 'number' && Number.isFinite(value)) ? value : undefined;
+          export default async function* (events) {
+            let captured = 0;
+            for await (const {type, data} of events) {
+              if (type !== 'test:fail' || data.details?.error?.failureType === 'subtestsFailed' || captured >= 20) continue;
+              const file = typeof data.file === 'string' ? relative(process.cwd(), data.file).replaceAll('\\', '/') : '';
+              const cause = data.details?.error?.cause;
+              const failure = {name: String(data.name).replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 160)};
+              if (file && !file.startsWith('../') && !isAbsolute(file) && /^[\w./ -]{1,240}$/.test(file)) failure.file = file;
+              if (Number.isSafeInteger(data.line) && data.line > 0) failure.line = data.line;
+              if (cause?.code === 'ERR_ASSERTION') {
+                const expected = scalar(cause.expected);
+                const actual = scalar(cause.actual);
+                if (expected !== undefined) failure.expected = expected;
+                if (actual !== undefined) failure.actual = actual;
+              }
+              captured++;
+              yield JSON.stringify(failure) + '\n';
+            }
+          }
+          NODE
+          export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--test-reporter=spec --test-reporter=file://$RUNNER_TEMP/rr-node-reporter.mjs --test-reporter-destination=stdout --test-reporter-destination=$RUNNER_TEMP/rr-node-failures.jsonl"
+          npm test
       - name: Record test evidence
         if: ${{ !cancelled() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
         env:
           RR_TEST_OUTCOME: ${{ steps.tests.outcome }}
-        run: node scripts/publish-ci-evidence.mjs
+        run: |
+          node --input-type=module <<'NODE'
+          import { createHash } from 'node:crypto';
+          import { readFile, writeFile } from 'node:fs/promises';
+          import { join } from 'node:path';
+          const { GITHUB_REPOSITORY: projectId, GITHUB_REF_NAME: branch,
+            GITHUB_SHA: commit, RR_TEST_OUTCOME: outcome } = process.env;
+          if (!['success', 'failure'].includes(outcome)) throw new Error('Missing test result');
+          const actual = outcome === 'success';
+          const time = new Date().toISOString();
+          const environment = 'github-actions';
+          const requirementId = 'CI-TESTS';
+          const fields = {schemaVersion: 2, requirementId, requirementVersion: 1, commit, environment,
+            testVersion: '1', expected: true, actual, status: actual ? 'PASS' : 'FAIL',
+            reason: actual ? 'Observation matches criterion' : 'Observation differs from criterion',
+            startedAt: time, finishedAt: time};
+          if (!actual) {
+            const text = await readFile(join(process.env.RUNNER_TEMP, 'rr-node-failures.jsonl'), 'utf8').catch(error => {
+              if (error.code === 'ENOENT') return '';
+              throw error;
+            });
+            if (text && Buffer.byteLength(text) <= 32768) {
+              fields.failedTests = text.trim().split('\n').slice(0, 20).map(line => JSON.parse(line));
+            }
+          }
+          const canonicalize = value => Array.isArray(value) ? value.map(canonicalize) :
+            value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort()
+              .map(key => [key, canonicalize(value[key])])) : value;
+          const canonical = JSON.stringify(canonicalize(fields));
+          const evidenceDigest = createHash('sha256').update(canonical).digest('hex');
+          const snapshot = {projectId, commit, environment, resume: {branch, verificationCommand: 'npm test'},
+            requirements: [{projectId, id: requirementId, version: 1, title: 'Repository test suite',
+              acceptanceCriteria: 'npm test exits successfully.'}],
+            receipts: [{projectId, receipt: {...fields, evidenceDigest}}]};
+          await writeFile('release-receipt.json', JSON.stringify(snapshot), {flag: 'wx'});
+          NODE
       - name: Publish test evidence
         if: ${{ !cancelled() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
         uses: actions/upload-artifact@v4
@@ -33,3 +98,22 @@ jobs:
           path: release-receipt.json
           if-no-files-found: error
           retention-days: 30
+      - name: Sync evidence to Release Receipt
+        if: ${{ !cancelled() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
+        continue-on-error: true
+        env:
+          RR_GITHUB_SYNC_KEY: ${{ secrets.RR_GITHUB_SYNC_KEY }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { readFile } from 'node:fs/promises';
+          const { RR_GITHUB_SYNC_KEY: key, GITHUB_RUN_ID: runId, GITHUB_RUN_ATTEMPT: attempt } = process.env;
+          if (!/^rrgh_[a-f0-9]{64}$/.test(key ?? '')) throw new Error('Configure RR_GITHUB_SYNC_KEY in Actions secrets.');
+          const snapshot = JSON.parse(await readFile('release-receipt.json', 'utf8'));
+          const response = await fetch('https://releasereceipt.dev/api/github-sync', {
+            method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15000),
+            headers: {Authorization: 'Bearer ' + key, 'Content-Type': 'application/json'},
+            body: JSON.stringify({snapshot, runId, attempt: Number(attempt)})
+          });
+          if (!response.ok) throw new Error('Release Receipt sync was not accepted (HTTP ' + response.status + ').');
+          console.log('Evidence saved in Release Receipt.');
+          NODE
