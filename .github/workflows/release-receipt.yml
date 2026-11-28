@@ -1,0 +1,35 @@
+name: Release Receipt evidence
+
+on: push
+
+permissions:
+  contents: read
+
+jobs:
+  evidence:
+    if: github.ref_type == 'branch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Run repository tests
+        id: tests
+        run: npm test
+      - name: Record test evidence
+        if: ${{ !cancelled() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
+        env:
+          RR_TEST_OUTCOME: ${{ steps.tests.outcome }}
+        run: node scripts/publish-ci-evidence.mjs
+      - name: Publish test evidence
+        if: ${{ !cancelled() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-receipt-${{ github.run_id }}-${{ github.run_attempt }}
+          path: release-receipt.json
+          if-no-files-found: error
+          retention-days: 30

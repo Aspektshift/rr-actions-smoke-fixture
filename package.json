@@ -1,0 +1,1 @@
+{"name":"rr-actions-smoke-fixture","private":true,"type":"module","scripts":{"test":"node --test test/synthetic.test.mjs"}}
