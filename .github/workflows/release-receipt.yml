@@ -33,3 +33,12 @@ jobs:
           path: release-receipt.json
           if-no-files-found: error
           retention-days: 30
+      - name: Sync evidence to Release Receipt
+        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
+        continue-on-error: true
+        env:
+          RR_GITHUB_SYNC_KEY: ${{ secrets.RR_GITHUB_SYNC_KEY }}
+        run: |
+          if [ -n "$RR_GITHUB_SYNC_KEY" ] && [ -f release-receipt.json ]; then
+            node scripts/send-ci-evidence.mjs
+          fi
